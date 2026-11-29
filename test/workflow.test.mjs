@@ -965,3 +965,41 @@ test('a finished run always has exactly one thing to post', () => {
   // Nothing produced anything: no message at all.
   assert.equal(pickRunResult({ order: ['i'], nodes: { i: { text: '' } } }, workflow), null)
 })
+test('publishing and running stay inside the given conversation', async () => {
+  resetWorkflowState()
+  const root = await mkdtemp(join(tmpdir(), 'dsh-aiwf-same-session-'))
+  const appended = []
+  const ctx = {
+    get(name) {
+      if (name === 'sessions') {
+        return {
+          get: (id) => ({
+            header: { cwd: root },
+            deriveMessages: () => [],
+            append: (kind, payload) => { appended.push({ id, kind }); return { seq: 1 } },
+          }),
+        }
+      }
+      if (name === 'agents') return { get: () => undefined, turnBoundaryOf: () => ({ lastTurn: 1 }) }
+      if (name === 'llm') return { stream: () => scriptedStream({ text: 'ok' }) }
+      if (name === 'tools') return { schemas: () => [], execute: async () => ({ results: [], additionalContexts: [], concluded: false }) }
+      if (name === 'skills') return { list: async () => [], get: async () => undefined }
+      return undefined
+    },
+    effect() {},
+  }
+  const receipt = publishToChat(ctx, 'session-A', '结果', [])
+  assert.equal(receipt.ok, true)
+  // Every append went to session-A; nothing invented another conversation.
+  assert.ok(appended.length > 0)
+  assert.ok(appended.every(entry => entry.id === 'session-A'))
+
+  const runId = await startRun(ctx, {
+    sessionId: 'session-A',
+    workflow: { id: 'main', nodes: [{ id: 'o', type: 'output', title: '输出', value: '交付', autoRead: false }], edges: [] },
+  })
+  const run = getRun(runId)
+  const deadline = Date.now() + 3000
+  while (run.status === 'running' && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(run.sessionId, 'session-A')
+})

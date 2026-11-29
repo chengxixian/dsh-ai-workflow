@@ -920,7 +920,15 @@ function clipToWidth(ctx, text, max) {
      */
     function WorkflowPanel(props) {
       const { t, ctx } = props
-      const sessionId = props.sessionId || props.session?.id || props.session?.sessionId || ''
+      // Follow the conversation the user is actually looking at. The slot hands
+      // us a session id, but a blank "new chat" only gets its real id once the
+      // first message is sent; reading the live selection keeps the canvas on
+      // that same conversation instead of stranding it on the placeholder.
+      const liveSession = typeof props.useSession === 'function' ? props.useSession() : undefined
+      const sessionId = String(
+        liveSession?.id ?? liveSession?.sessionId
+        ?? props.sessionId ?? props.session?.id ?? props.session?.sessionId ?? '',
+      )
       const [workflow, setWorkflowState] = React.useState(null)
       /** Undo / redo stacks of graph snapshots; runtime-only, never saved. */
       const historyRef = React.useRef({ past: [], future: [] })
