@@ -171,6 +171,11 @@ function folderOf(ctx, sessionId) {
 
 /** Node kinds the panel can create. */
 export const NODE_TYPES = ['leader', 'input', 'output', 'model', 'exchange', 'comfy']
+/** Node kinds a leader-authored plan may contain; ComfyUI is opt-in by hand. */
+export const PLAN_NODE_TYPES = ['input', 'output', 'model', 'exchange', 'leader']
+/** A leader-authored graph stays small on purpose: it must stay readable. */
+export const MAX_PLAN_NODES = 8
+export const MAX_PLAN_EDGES = 12
 
 /**
  * Build an empty workflow.
@@ -224,6 +229,8 @@ export function normalizeWorkflow(input) {
       temperature: Number.isFinite(Number(raw.temperature)) ? Math.max(0, Math.min(2, Number(raw.temperature))) : undefined,
       maxTokens: Number.isFinite(Number(raw.maxTokens)) ? Math.max(1, Math.min(400_000, Number(raw.maxTokens))) : undefined,
       prompt: typeof raw.prompt === 'string' ? raw.prompt.slice(0, MAX_PROMPT_CHARS) : '',
+      // Leader-authored graphs: the leader plans its own team at run time.
+      selfAuthor: raw.selfAuthor === true,
       // Leader → member brief: what this member is responsible for when the
       // whole team gets the same user message.
       dispatchHint: typeof raw.dispatchHint === 'string' ? raw.dispatchHint.slice(0, 4000) : '',
@@ -1731,6 +1738,15 @@ async function executeNode(options) {
       ? supplied
       : node.autoRead === false ? String(node.value ?? '') : (await readLatestUserText(ctx, sessionId)) || String(node.value ?? '')
     if (text.trim() === '') throw new Error('Leader 节点没有收到用户消息：接一根用户消息线，或在对话栏输入文字')
+    if (node.selfAuthor === true) {
+      // The leader designs its own team: plan → normalise → save, and report
+      // what it built. The saved graph is what the canvas shows next.
+      const llm = ctx.get('llm')
+      const authored = await authorWorkflow({ ctx, llm, node, task: text, defaults, sessionId })
+      if (authored === null) throw new Error('Leader 没有产出可用的工作流计划（模型回复里没有合法 JSON）')
+      emit({ kind: 'authored', nodes: authored.workflow.nodes.length, edges: authored.workflow.edges.length })
+      return { text: authored.summary, images: [], authored: true }
+    }
     return { text, images: [] }
   }
   if (node.type === 'input') {
@@ -2562,6 +2578,137 @@ export async function importWorkflow(ctx, sessionId, input) {
   await mkdir(folder.dir, { recursive: true })
   await writeFile(join(folder.dir, 'main.json'), JSON.stringify(workflow, null, 2), 'utf8')
   return { ok: true, workflow, nodes: workflow.nodes.length, edges: workflow.edges.length }
+}
+
+/**
+ * Parse a workflow plan out of a model reply.
+ *
+ * The model may wrap the JSON in prose or a fenced block, so the first balanced
+ * object that has a `nodes` array wins. Anything unusable returns null instead
+ * of half-applying a broken graph.
+ * @param reply - raw model text.
+ * @returns normalised workflow, or null.
+ */
+export function parseWorkflowPlan(reply) {
+  const text = String(reply ?? '')
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text)
+  const candidates = []
+  if (fenced !== null) candidates.push(fenced[1])
+  candidates.push(text)
+  for (const candidate of candidates) {
+    const start = candidate.indexOf('{')
+    const end = candidate.lastIndexOf('}')
+    if (start < 0 || end <= start) continue
+    let parsed
+    try {
+      parsed = JSON.parse(candidate.slice(start, end + 1))
+    } catch {
+      continue
+    }
+    if (parsed === null || typeof parsed !== 'object') continue
+    const rawNodes = Array.isArray(parsed.nodes) ? parsed.nodes : Array.isArray(parsed.workflow?.nodes) ? parsed.workflow.nodes : null
+    if (rawNodes === null) continue
+    const rawEdges = Array.isArray(parsed.edges) ? parsed.edges : Array.isArray(parsed.workflow?.edges) ? parsed.workflow.edges : []
+    const nodes = []
+    for (const node of rawNodes.slice(0, MAX_PLAN_NODES)) {
+      if (node === null || typeof node !== 'object') continue
+      const type = PLAN_NODE_TYPES.includes(node.type) ? node.type : 'model'
+      nodes.push({
+        ...node,
+        id: typeof node.id === 'string' && /^[A-Za-z0-9_-]{1,32}$/.test(node.id) ? node.id : `n${nodes.length + 1}`,
+        type,
+        title: typeof node.title === 'string' && node.title !== '' ? node.title.slice(0, 40) : `节点 ${nodes.length + 1}`,
+        x: Number.isFinite(Number(node.x)) ? Number(node.x) : 40 + (nodes.length % 3) * 300,
+        y: Number.isFinite(Number(node.y)) ? Number(node.y) : 40 + Math.floor(nodes.length / 3) * 220,
+      })
+    }
+    if (nodes.length === 0) continue
+    const ids = new Set(nodes.map(node => node.id))
+    const edges = []
+    for (const edge of rawEdges.slice(0, MAX_PLAN_EDGES)) {
+      if (edge === null || typeof edge !== 'object') continue
+      const from = edge.from ?? {}
+      const to = edge.to ?? {}
+      if (!ids.has(from.node) || !ids.has(to.node) || from.node === to.node) continue
+      if (typeof from.port !== 'string' || typeof to.port !== 'string') continue
+      edges.push({ from: { node: from.node, port: from.port }, to: { node: to.node, port: to.port } })
+    }
+    return normalizeWorkflow({ id: 'main', title: 'Leader 自建工作流', autoRun: false, nodes, edges })
+  }
+  return null
+}
+
+/**
+ * Ask the leader's own model to design a graph, then persist it.
+ * @param options - `{ ctx, llm, node, task, defaults }`.
+ * @returns `{ workflow, summary }` or null when the plan was unusable.
+ */
+export async function authorWorkflow({ ctx, llm, node, task, defaults, sessionId }) {
+  const provider = node.provider !== '' ? node.provider : defaults?.provider ?? ''
+  const model = node.model !== '' ? node.model : defaults?.model ?? ''
+  if (provider === '' || model === '') throw new Error('Leader 自建工作流需要先选好 provider/model')
+  const planPrompt = [
+    '你是工作流架构师。把用户的任务拆成一张可执行的小图。',
+    '只输出 JSON，格式：',
+    '{"nodes":[{"id":"n1","type":"input","title":"输入","prompt":""},'
+      + '{"id":"n2","type":"model","title":"写手","prompt":"这个节点该做什么","dispatchHint":"分工一句话"},'
+      + '{"id":"n3","type":"output","title":"输出","prompt":""}],',
+    '"edges":[{"from":{"node":"n1","port":"out"},"to":{"node":"n2","port":"in"}},'
+      + '{"from":{"node":"n2","port":"out"},"to":{"node":"n3","port":"in"}}]}',
+    `约束：节点 2-${MAX_PLAN_NODES} 个；类型只能是 ${PLAN_NODE_TYPES.join('/')}；`
+      + '必须有一个 input 起点和一个 output 终点；端口：模型节点 in/exchange/out，输入节点 out，输出节点 in，Leader 用 out/input/result。',
+    '不要写解释，不要写 markdown 代码块以外的内容。',
+    '',
+    `用户任务：${String(task).slice(0, 2000)}`,
+  ].join('\n')
+  let reply = ''
+  const stream = llm.stream({
+    provider,
+    model,
+    system: '你只输出严格 JSON。',
+    messages: [userMessage(planPrompt)],
+  })
+  const attempt = await collectStream(stream)
+  reply = attempt.text
+  let workflow = parseWorkflowPlan(reply)
+  if (workflow === null) {
+    // One retry with the shortest possible instruction: some models answer the
+    // first planning prompt with prose no matter what.
+    const retry = llm.stream({
+      provider,
+      model,
+      system: '只输出 JSON，不要解释。',
+      messages: [userMessage(`把下面任务拆成 JSON（nodes/edges）：\n${String(task).slice(0, 1200)}`)],
+    })
+    const second = await collectStream(retry)
+    workflow = parseWorkflowPlan(second.text)
+  }
+  if (workflow === null) {
+    // Last resort: a three-node default graph, clearly labelled, so the leader
+    // still hands the user something runnable.
+    workflow = parseWorkflowPlan(JSON.stringify({
+      nodes: [
+        { id: 'n1', type: 'input', title: '输入', prompt: '' },
+        { id: 'n2', type: 'model', title: '执行', prompt: String(node.prompt ?? '').slice(0, 2000) || '完成用户任务并给出可直接交付的结果。', dispatchHint: '负责主要的产出' },
+        { id: 'n3', type: 'output', title: '输出', prompt: '' },
+      ],
+      edges: [
+        { from: { node: 'n1', port: 'out' }, to: { node: 'n2', port: 'in' } },
+        { from: { node: 'n2', port: 'out' }, to: { node: 'n3', port: 'in' } },
+      ],
+    }))
+  }
+  if (workflow === null) return null
+  const folder = workflowDirOf(ctx, sessionId ?? '')
+  if (folder?.dir === undefined) return null
+  // The authored graph becomes the conversation's graph, so the canvas shows it.
+  await mkdir(folder.dir, { recursive: true })
+  await writeFile(join(folder.dir, 'main.json'), JSON.stringify(workflow, null, 2), 'utf8')
+  const summary = [
+    `Leader 建好了一张图：${workflow.nodes.length} 个节点、${workflow.edges.length} 条连线。`,
+    ...workflow.nodes.map(item => `- ${item.title}（${item.type}）${item.dispatchHint ? `：${item.dispatchHint}` : ''}`),
+  ].join('\n')
+  return { workflow, summary, folder }
 }
 
 /**

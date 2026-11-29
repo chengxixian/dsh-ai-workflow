@@ -150,3 +150,18 @@ The wiring is in place (`agent/inbox/inserted` / `session/event` listeners, a
 `run/active` route so the canvas adopts runs it did not start, and a pre-step
 rejection), but the trigger does not fire reliably on this build yet — treat it
 as experimental and use the **Run** button.
+### The leader can build its own workflow
+
+Turn on **Build its own workflow** on a leader node and pick a provider/model. On
+run, the leader asks its model for a plan — nodes, edges, per-node prompts and
+team briefs — and the Host turns it into a real graph:
+
+- the plan JSON is parsed leniently (fenced blocks and prose both work),
+- node types are limited to `input` / `output` / `model` / `exchange` / `leader`,
+  at most 8 nodes and 12 edges, and `comfy` never comes from a plan,
+- the graph is written to this conversation's `main.json`, the canvas reloads it
+  and frames it, and the leader reports what it built,
+- if the model answers with prose twice, the leader falls back to a three-node
+  input → model → output graph instead of failing.
+
+The leader's reply lists every node it created, so the plan is auditable.

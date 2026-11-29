@@ -111,6 +111,9 @@ window.__ModuleLoader__.load({
       "wfExpand": "Expand graph",
       "wfNoNegative": "This workflow has no negative-prompt input",
       "wfPreview": "Preview submit",
+      "wfAuthored": "The leader rebuilt the workflow from disk",
+      "wfSelfAuthor": "Build its own workflow",
+      "wfSelfAuthorHint": "When it runs, the leader asks its model for a plan and turns it into the graph, then the canvas shows the result",
       "wfAutoRun": "Auto-run",
       "wfAutoRunHint": "Let this graph answer the conversation: each new message starts it and the chat agent stands aside until the reply is ready",
       "wfFit": "Fit",
@@ -221,6 +224,9 @@ window.__ModuleLoader__.load({
       "wfExpand": "展开节点图",
       "wfNoNegative": "该工作流没有负向提示词输入",
       "wfPreview": "预览提交",
+      "wfAuthored": "Leader 已重建工作流并加载",
+      "wfSelfAuthor": "自建工作流",
+      "wfSelfAuthorHint": "运行时先让模型给出计划，由 Host 生成整张图并写盘，画布随即显示结果",
       "wfAutoRun": "自动运行",
       "wfAutoRunHint": "让这张图代替对话作答：每条新消息都会驱动它，回复就绪前聊天代理不再抢答",
       "wfFit": "适应",
@@ -1100,6 +1106,20 @@ function clipToWidth(ctx, text, max) {
               try { sessionStorage.removeItem(WF_RUN_KEY) } catch { /* ignore */ }
               setNotice(data.run.status === 'done' ? t('wfRunDone') : (data.run.error || t('wfRunFailed')))
               setRunId('')
+              // A leader-authored graph replaced the file on disk: show it.
+              const authored = (data.run.events ?? []).some(event => event.kind === 'authored')
+              if (authored) {
+                void wfCall('load', { query: { sessionId } })
+                  .then((fresh) => {
+                    if (fresh?.workflow === undefined) return
+                    setWorkflow(fresh.workflow, false)
+                    historyRef.current = { past: [], future: [] }
+                    setNotice(t('wfAuthored'))
+                    // Frame the graph the leader just wrote.
+                    // The pane may still be resizing; frame twice so the graph lands centered.\n                    setTimeout(() => fitView(), 150)\n                    setTimeout(() => fitView(), 700)
+                  })
+                  .catch(() => undefined)
+              }
               return
             }
           } catch (caught) {
@@ -1741,6 +1761,48 @@ function clipToWidth(ctx, text, max) {
               'div',
               null,
               h('div', { className: 'dsh-wf-node-model' }, node.type === 'leader' ? t('wfLeaderHint') : t('wfChatInputHint')),
+              node.type === 'leader'
+                ? h(
+                  'div',
+                  null,
+                  h('label', { className: 'dsh-wf-check' },
+                    h('input', {
+                      type: 'checkbox',
+                      checked: node.selfAuthor === true,
+                      onChange: event => patchNode(node.id, { selfAuthor: event.target.checked }),
+                    }),
+                    h('span', null, t('wfSelfAuthor')),
+                  ),
+                  h('div', { className: 'dsh-wf-node-model' }, t('wfSelfAuthorHint')),
+                  h(WfField, { label: 'Provider' }, h(
+                    'select',
+                    {
+                      className: 'dsh-wf-select',
+                      value: node.provider ?? '',
+                      onChange: event => patchNode(node.id, { provider: event.target.value }),
+                    },
+                    h('option', { value: '' }, '—'),
+                    catalog.providers.map((item) => {
+                      // The catalog may advertise providers as ids or objects.
+                      const id = typeof item === 'string' ? item : String(item?.id ?? item?.name ?? '')
+                      const label = typeof item === 'string' ? item : String(item?.name ?? item?.id ?? id)
+                      return h('option', { key: id, value: id }, label)
+                    }),
+                  )),
+                  h(WfField, { label: t('wfModel') }, h(
+                    'select',
+                    {
+                      className: 'dsh-wf-select',
+                      value: node.model ?? '',
+                      onChange: event => patchNode(node.id, { model: event.target.value }),
+                    },
+                    h('option', { value: '' }, '—'),
+                    catalog.models
+                      .filter(item => node.provider === undefined || node.provider === '' || item.provider === node.provider)
+                      .map(item => h('option', { key: `${item.provider}/${item.id}`, value: item.id }, `${item.provider}/${item.id}`)),
+                  )),
+                )
+                : null,
               h(WfField, { label: t('wfChatInput') }, h('textarea', {
                 className: 'dsh-wf-area',
                 rows: 4,

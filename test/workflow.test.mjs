@@ -16,6 +16,7 @@ import {
   loadComfyGraph,
   normalizeWorkflow,
   parseExchange,
+  parseWorkflowPlan,
   readLatestUserText,
   promptFields,
   publishToChat,
@@ -772,4 +773,101 @@ test('auto-run only when the graph opted in and has a consumer', () => {
   assert.equal(shouldAutoRun(null), false)
   // The flag survives a round trip through the persisted shape.
   assert.equal(normalizeWorkflow({ ...base, autoRun: true }).autoRun, true)
+})
+test('a leader-authored plan is parsed, capped and sanitised', () => {
+  const plan = {
+    nodes: [
+      { id: 'n1', type: 'input', title: '输入', prompt: '' },
+      { id: 'n2', type: 'model', title: '写手', prompt: '写文案', dispatchHint: '只管文案' },
+      { id: 'n3', type: 'output', title: '输出', prompt: '' },
+    ],
+    edges: [
+      { from: { node: 'n1', port: 'out' }, to: { node: 'n2', port: 'in' } },
+      { from: { node: 'n2', port: 'out' }, to: { node: 'n3', port: 'in' } },
+    ],
+  }
+  // Plain JSON, fenced JSON, and prose around the object all work.
+  const plain = parseWorkflowPlan(JSON.stringify(plan))
+  const fenced = parseWorkflowPlan(`\`\`\`json\n${JSON.stringify(plan)}\n\`\`\``)
+  const prose = parseWorkflowPlan(`这是计划：\n${JSON.stringify(plan)}\n就这些。`)
+  for (const parsed of [plain, fenced, prose]) {
+    assert.equal(parsed.nodes.length, 3)
+    assert.equal(parsed.edges.length, 2)
+    assert.equal(parsed.nodes[1].dispatchHint, '只管文案')
+    assert.equal(parsed.autoRun, false)
+  }
+  assert.equal(parseWorkflowPlan('没有 JSON 的回复'), null)
+  assert.equal(parseWorkflowPlan('{"foo":1}'), null)
+
+  // Illegal types fall back to model; too many nodes are cut; bad edges dropped.
+  const messy = {
+    nodes: [
+      ...Array.from({ length: 12 }, (_, index) => ({ id: `n${index + 1}`, type: index === 0 ? 'comfy' : 'model', title: `t${index}` })),
+      { id: 'bad id!', type: 'input', title: '输入' },
+    ],
+    edges: [
+      { from: { node: 'n1', port: 'out' }, to: { node: 'n2', port: 'in' } },
+      { from: { node: 'n1', port: 'out' }, to: { node: 'missing', port: 'in' } },
+      { from: { node: 'n1', port: 'out' }, to: { node: 'n1', port: 'in' } },
+    ],
+  }
+  const capped = parseWorkflowPlan(JSON.stringify(messy))
+  assert.equal(capped.nodes.length, 8)
+  assert.equal(capped.nodes[0].type, 'model', 'comfy is not part of a plan')
+  assert.equal(capped.edges.length, 1)
+})
+test('a leader with selfAuthor builds and saves a graph from a plan', async () => {
+  resetWorkflowState()
+  const root = await mkdtemp(join(tmpdir(), 'dsh-aiwf-author-'))
+  const plan = {
+    nodes: [
+      { id: 'n1', type: 'input', title: '输入', prompt: '' },
+      { id: 'n2', type: 'model', title: '写手', prompt: '写一句话', dispatchHint: '只写一句' },
+      { id: 'n3', type: 'output', title: '输出', prompt: '' },
+    ],
+    edges: [
+      { from: { node: 'n1', port: 'out' }, to: { node: 'n2', port: 'in' } },
+      { from: { node: 'n2', port: 'out' }, to: { node: 'n3', port: 'in' } },
+    ],
+  }
+  const llm = {
+    stream(options) {
+      // The planning call returns the plan; nothing else should call the model.
+      assert.match(JSON.stringify(options.messages), /工作流架构师/)
+      return scriptedStream({ text: `\`\`\`json\n${JSON.stringify(plan)}\n\`\`\`` })
+    },
+  }
+  const ctx = {
+    get(name) {
+      if (name === 'sessions') return { get: () => ({ header: { cwd: root } }) }
+      if (name === 'agents') return { get: () => undefined, turnBoundaryOf: () => ({ lastTurn: 1 }) }
+      if (name === 'llm') return llm
+      if (name === 'tools') return { schemas: () => [], execute: async () => ({ results: [], additionalContexts: [], concluded: false }) }
+      if (name === 'skills') return { list: async () => [], get: async () => undefined }
+      return undefined
+    },
+    effect() {},
+  }
+  const runId = await startRun(ctx, {
+    sessionId: 'session-author',
+    workflow: {
+      id: 'main',
+      nodes: [
+        { id: 'L', type: 'leader', title: 'Leader', selfAuthor: true, provider: 'p', model: 'm', autoRead: false, value: '做一个欢迎页', x: 0, y: 0 },
+      ],
+      edges: [],
+    },
+  })
+  const run = getRun(runId)
+  const deadline = Date.now() + 5000
+  while (run.status === 'running' && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(run.status, 'done', run.error)
+  assert.match(run.nodes.L.text, /3 个节点、2 条连线/)
+  const events = (run.events ?? []).filter(event => event.kind === 'authored')
+  assert.equal(events.length, 1)
+  assert.equal(events[0].nodes, 3)
+  const saved = JSON.parse(await readFile(join(root, 'dsh-workflows', 'session-author', 'main.json'), 'utf8'))
+  assert.equal(saved.nodes.length, 3)
+  assert.equal(saved.nodes[1].dispatchHint, '只写一句')
+  assert.equal(saved.edges.length, 2)
 })
