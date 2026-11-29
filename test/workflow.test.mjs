@@ -10,6 +10,9 @@ import {
   comfyProgress,
   emptyWorkflow,
   getRun,
+  handOverMaybe,
+  runHandover,
+  handoverState,
   graphFromApi,
   graphFromUi,
   importWorkflow,
@@ -870,4 +873,67 @@ test('a leader with selfAuthor builds and saves a graph from a plan', async () =
   assert.equal(saved.nodes.length, 3)
   assert.equal(saved.nodes[1].dispatchHint, '只写一句')
   assert.equal(saved.edges.length, 2)
+})
+test('the first message of a handed-over conversation authors and runs a graph', async () => {
+  resetWorkflowState()
+  const root = await mkdtemp(join(tmpdir(), 'dsh-aiwf-handover-'))
+  const plan = {
+    nodes: [
+      { id: 'n1', type: 'input', title: '输入' },
+      { id: 'n2', type: 'model', title: '执行', prompt: '回答用户' },
+      { id: 'n3', type: 'output', title: '输出' },
+    ],
+    edges: [
+      { from: { node: 'n1', port: 'out' }, to: { node: 'n2', port: 'in' } },
+      { from: { node: 'n2', port: 'out' }, to: { node: 'n3', port: 'in' } },
+    ],
+  }
+  const published = []
+  const llm = {
+    stream(options) {
+      const text = JSON.stringify(options.messages)
+      if (text.includes('工作流架构师')) return scriptedStream({ text: JSON.stringify(plan) })
+      return scriptedStream({ text: '回复：好的' })
+    },
+  }
+  const ctx = {
+    get(name) {
+      if (name === 'sessions') {
+        return {
+          get: () => ({
+            header: { cwd: root },
+            deriveMessages: () => [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '帮我写个开场白' }] }],
+            append: (event) => { published.push(event); return { seq: 1 } },
+          }),
+        }
+      }
+      if (name === 'agents') return { get: () => undefined, turnBoundaryOf: () => ({ lastTurn: 1 }) }
+      if (name === 'llm') return llm
+      if (name === 'tools') return { schemas: () => [], execute: async () => ({ results: [], additionalContexts: [], concluded: false }) }
+      if (name === 'skills') return { list: async () => [], get: async () => undefined }
+      return undefined
+    },
+    effect() {},
+  }
+
+  // No graph yet and no hand-over marker: the chat agent keeps the turn.
+  const before = await handoverState(ctx, 'session-handover')
+  assert.equal(before.on, false)
+  assert.equal(await handOverMaybe(ctx, 'session-handover', { modelSelection: { provider: 'p', model: 'm' } }), false)
+
+  // Turn the switch on, then send the first message again.
+  const { mkdir, writeFile } = await import('node:fs/promises')
+  await mkdir(join(root, 'dsh-workflows', 'session-handover'), { recursive: true })
+  await writeFile(join(root, 'dsh-workflows', 'session-handover', 'auto-agent'), 'on', 'utf8')
+
+  const on = await handoverState(ctx, 'session-handover')
+  assert.equal(on.on, true)
+
+  const handled = await runHandover(ctx, 'session-handover', '帮我写个开场白', { provider: 'p', model: 'm' })
+  assert.equal(handled, true, JSON.stringify(published).slice(0, 400))
+
+  const saved = JSON.parse(await readFile(join(root, 'dsh-workflows', 'session-handover', 'main.json'), 'utf8'))
+  assert.equal(saved.autoRun, true, 'the authored graph joins the hand-over mode')
+  assert.equal(saved.nodes.length, 3)
+  assert.equal(saved.nodes.length, 3)
 })

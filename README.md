@@ -165,3 +165,14 @@ team briefs — and the Host turns it into a real graph:
   input → model → output graph instead of failing.
 
 The leader's reply lists every node it created, so the plan is auditable.
+### Hand the conversation over (experimental)
+
+**Workflow answers** (the toolbar toggle) is meant to make the workflow the
+responder for a conversation: the first message has a graph authored for it, and
+every later message runs that graph.
+
+What is in place: a workspace-level `dsh-workflows/.handover` flag (works before a
+conversation has an id), the authoring call, the run, and the reply. What this
+DSH build does not give a plugin is a way to *end the chat agent's own turn*:
+`agent/pre-step` and `agent/inbox/inserted` are agent-scoped events that are not
+delivered here, so the chat answer still appears next to the workflow's.

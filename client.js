@@ -114,7 +114,7 @@ window.__ModuleLoader__.load({
       "wfAuthored": "The leader rebuilt the workflow from disk",
       "wfSelfAuthor": "Build its own workflow",
       "wfSelfAuthorHint": "When it runs, the leader asks its model for a plan and turns it into the graph, then the canvas shows the result",
-      "wfAutoRun": "Auto-run",
+      "wfAutoRun": "Workflow answers",
       "wfAutoRunHint": "Let this graph answer the conversation: each new message starts it and the chat agent stands aside until the reply is ready",
       "wfFit": "Fit",
       "wfFitHint": "Frame every node in the canvas",
@@ -227,7 +227,7 @@ window.__ModuleLoader__.load({
       "wfAuthored": "Leader 已重建工作流并加载",
       "wfSelfAuthor": "自建工作流",
       "wfSelfAuthorHint": "运行时先让模型给出计划，由 Host 生成整张图并写盘，画布随即显示结果",
-      "wfAutoRun": "自动运行",
+      "wfAutoRun": "交给工作流",
       "wfAutoRunHint": "让这张图代替对话作答：每条新消息都会驱动它，回复就绪前聊天代理不再抢答",
       "wfFit": "适应",
       "wfFitHint": "把整张图收进视野",
@@ -969,6 +969,8 @@ function clipToWidth(ctx, text, max) {
       const [comfyRaw, setComfyRaw] = React.useState({})
       /** ComfyUI queue snapshot: `{ ok, running, done, total, executing }`. */
       const [comfyProgress, setComfyProgress] = React.useState(null)
+      /** True when this conversation is answered by the workflow. */
+      const [handover, setHandover] = React.useState(false)
       /** Right-clicked connection: `{ id, x, y, label }` or null. */
       const [edgeMenu, setEdgeMenu] = React.useState(null)
 
@@ -1003,6 +1005,7 @@ function clipToWidth(ctx, text, max) {
             const data = await wfCall('load', { query: { sessionId } })
             if (!alive) return
             setWorkflow(data.workflow, false)
+            setHandover(data.handover === true || data.workflow?.autoRun === true)
             savedRef.current = JSON.stringify({ title: data.workflow.title, nodes: data.workflow.nodes.map(wfPersisted), edges: data.workflow.edges })
             if (data.source === 'new') setNotice(t('wfEmpty'))
           } catch (caught) {
@@ -2486,12 +2489,20 @@ function clipToWidth(ctx, text, max) {
           h(Button, { label: t('wfImport'), title: t('wfImportHint'), onClick: () => void importGraph() }),
           h('span', { className: 'dsh-wf-sp' }),
           h(Button, {
-            label: `${t('wfAutoRun')} ${workflow?.autoRun === true ? 'ON' : 'OFF'}`,
+            label: `${t('wfAutoRun')} ${handover === true ? 'ON' : 'OFF'}`,
             title: t('wfAutoRunHint'),
-            tone: workflow?.autoRun === true ? 'primary' : 'plain',
-            onClick: () => {
-              if (workflow === null) return
-              setWorkflow({ ...workflow, autoRun: workflow.autoRun !== true })
+            tone: handover === true ? 'primary' : 'plain',
+            onClick: async () => {
+              const next = handover !== true
+              // The marker lives next to the graph, so it works before the first
+              // message authors one.
+              try {
+                const receipt = await wfCall('handover', { method: 'POST', body: { sessionId, on: next, scope: 'workspace' } })
+                if (receipt.ok === true) setHandover(next)
+                if (workflow !== null && workflow.autoRun !== next) setWorkflow({ ...workflow, autoRun: next })
+              } catch (caught) {
+                setNotice(String(caught?.message ?? caught))
+              }
             },
           }),
           h(Button, { label: running ? t('wfStop') : t('wfRun'), tone: running ? 'danger' : 'primary', disabled: workflow === null || nodes.length === 0 || sessionId === '', onClick: () => { void (running ? stopRun() : startRun()) } }),

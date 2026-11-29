@@ -14,7 +14,7 @@
 import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { existsSync, writeFileSync } from 'node:fs'
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 /** Route prefix served below the page origin. */
@@ -2115,6 +2115,7 @@ export function registerWorkflowRoutes(ctx) {
     { path: `${ROUTE_PREFIX}/chat/input`, methods: ['GET'], fetch: (request) => serveChatInput(ctx, request) },
     { path: `${ROUTE_PREFIX}/chat/reply`, methods: ['POST'], fetch: (request) => serveChatReply(ctx, request) },
     { path: `${ROUTE_PREFIX}/graph/export`, methods: ['GET'], fetch: (request) => serveGraphExport(ctx, request) },
+    { path: `${ROUTE_PREFIX}/handover`, methods: ['POST'], fetch: (request) => serveHandover(ctx, request) },
     { path: `${ROUTE_PREFIX}/graph/import`, methods: ['POST'], fetch: (request) => serveGraphImport(ctx, request) },
     { path: `${ROUTE_PREFIX}/comfy/progress`, methods: ['GET'], fetch: (request) => serveComfyProgress(request) },
   ]
@@ -2153,17 +2154,42 @@ export function registerWorkflowRoutes(ctx) {
       }
       if (!text.includes('"role":"user"')) return
       if (text.includes('ai-workflow')) return
-      void startAutoRun(ctx, sessionId).catch(() => undefined)
+      // A handed-over conversation runs its graph for this message; every other
+      // conversation only auto-runs when its graph opted in.
+      void handoverState(ctx, sessionId)
+        .then((state) => {
+          if (state.on !== true) return startAutoRun(ctx, sessionId)
+          return runHandover(ctx, sessionId, readLatestUserText(ctx, sessionId), {})
+        })
+        .catch(() => undefined)
     })
 
-    ctx.on('agent/pre-step', (payload, next) => {
+    ctx.on('agent/pre-step', async (payload, next) => {
       const sessionId = String(payload?.agent?.id ?? '')
-      if (sessionId !== '' && autoRuns.get(sessionId) !== undefined && payload?.step === 1) {
-        // The graph is answering this message; do not spend a model turn on it.
+      if (sessionId === '' || payload?.step !== 1) return next()
+      // The graph answers the conversation while its own run is in flight.
+      if (autoRuns.get(sessionId) !== undefined) {
         autoRuns.delete(sessionId)
-        return Promise.resolve({ kind: 'reject' })
+        return { kind: 'reject' }
       }
-      return next()
+      // Hand-over check: only the cheap folder read happens inside the turn. The
+      // authoring call and the run are kicked off after the rejection, because a
+      // nested model request inside a step would queue behind the step itself.
+      let on = false
+      try {
+        on = (await handoverState(ctx, sessionId)).on === true
+      } catch {
+        on = false
+      }
+      if (on !== true) return next()
+      const task = await Promise.resolve().then(() => readLatestUserText(ctx, sessionId)).catch(() => '')
+      autoRuns.set(sessionId, true)
+      setTimeout(() => {
+        void runHandover(ctx, sessionId, task, payload?.modelSelection ?? {}).catch(() => {
+          autoRuns.delete(sessionId)
+        })
+      }, 0)
+      return { kind: 'reject' }
     })
   }
 
@@ -2207,11 +2233,18 @@ async function serveLoad(ctx, request) {
   if (folder.error !== undefined) return json({ ok: false, ...folder }, 400)
   const id = safeId(url.searchParams.get('id') ?? 'main') ?? 'main'
   const path = join(folder.dir, `${id}.json`)
+  let handover = false
+  try {
+    handover = (await readFile(join(folder.dir, 'auto-agent'), 'utf8')).trim() === 'on'
+  } catch {
+    handover = false
+  }
   try {
     const text = await readFile(path, 'utf8')
-    return json({ ok: true, workflow: normalizeWorkflow(JSON.parse(text)), source: 'disk' })
+    const workflow = normalizeWorkflow(JSON.parse(text))
+    return json({ ok: true, workflow, source: 'disk', handover: handover || workflow.autoRun === true })
   } catch {
-    return json({ ok: true, workflow: emptyWorkflow(), source: 'new' })
+    return json({ ok: true, workflow: emptyWorkflow(), source: 'new', handover })
   }
 }
 
@@ -2528,6 +2561,65 @@ async function serveChatReply(ctx, request) {
 }
 
 /**
+ * Hand a conversation over to the workflow (or take it back).
+ *
+ * The flag is a small marker file next to the graph, so it works even before a
+ * graph exists: the first message then has one authored for it.
+ * @param ctx - Host context.
+ * @param request - POST `{ sessionId, on }`.
+ * @returns `{ ok, on }`.
+ */
+async function serveHandover(ctx, request) {
+  try {
+    return await handoverWrite(ctx, request)
+  } catch (error) {
+    return json({ ok: false, error: String(error?.message ?? error) }, 400)
+  }
+}
+
+/**
+ * Body of the hand-over route, wrapped so a filesystem slip reports itself.
+ * @param ctx - Host context.
+ * @param request - POST body.
+ * @returns the JSON response.
+ */
+async function handoverWrite(ctx, request) {
+  const input = await readJson(request)
+  if (input === undefined) return json({ ok: false, error: 'bad-body' }, 400)
+  // Workspace scope: applies to conversations that do not exist yet.
+  if (input.scope === 'workspace') {
+    const path = handoverFlagPath(ctx, typeof input.sessionId === 'string' ? input.sessionId : '')
+    await mkdir(join(path, '..'), { recursive: true })
+    if (input.on === true) {
+      await writeFile(path, 'on', 'utf8')
+    } else {
+      try {
+        await unlink(path)
+      } catch {
+        /* already gone */
+      }
+    }
+    return json({ ok: true, on: input.on === true, scope: 'workspace' })
+  }
+  if (typeof input.sessionId !== 'string' || input.sessionId === '') {
+    return json({ ok: false, error: 'bad-body' }, 400)
+  }
+  const folder = workflowDirOf(ctx, input.sessionId)
+  if (folder?.dir === undefined) return json({ ok: false, error: 'unknown-session' }, 400)
+  await mkdir(folder.dir, { recursive: true })
+  if (input.on === true) {
+    await writeFile(join(folder.dir, 'auto-agent'), 'on', 'utf8')
+  } else {
+    try {
+      await unlink(join(folder.dir, 'auto-agent'))
+    } catch {
+      /* already gone */
+    }
+  }
+  return json({ ok: true, on: input.on === true })
+}
+
+/**
  * Export the saved graph as the same JSON the file holds, so it can be copied
  * out of one conversation and pasted into another.
  * @param ctx - Host context.
@@ -2568,6 +2660,17 @@ async function serveGraphImport(ctx, request) {
  * @param input - candidate graph.
  * @returns `{ ok, workflow, nodes, edges }`.
  */
+/**
+ * Report whether a conversation is handed over to its workflow.
+ * @param ctx - Host context.
+ * @param sessionId - conversation.
+ * @returns `{ ok, handover }`.
+ */
+export async function handoverFlag(ctx, sessionId) {
+  const state = await handoverState(ctx, sessionId)
+  return { ok: true, handover: state.on }
+}
+
 export async function importWorkflow(ctx, sessionId, input) {
   const workflow = normalizeWorkflow(input)
   const folder = workflowDirOf(ctx, sessionId)
@@ -2709,6 +2812,168 @@ export async function authorWorkflow({ ctx, llm, node, task, defaults, sessionId
     ...workflow.nodes.map(item => `- ${item.title}（${item.type}）${item.dispatchHint ? `：${item.dispatchHint}` : ''}`),
   ].join('\n')
   return { workflow, summary, folder }
+}
+
+/**
+ * Is this conversation handed over to the workflow?
+ *
+ * The switch lives in the graph (`autoRun`) and, for a conversation that has no
+ * graph yet, in a marker file the panel writes when the user turns auto-run on
+ * before drawing anything.
+ * @param ctx - Host context.
+ * @param sessionId - conversation.
+ * @returns `{ on, workflow }`.
+ */
+export async function handoverState(ctx, sessionId) {
+  const folder = workflowDirOf(ctx, sessionId)
+  if (folder?.dir === undefined) return { on: false, workflow: undefined, folder }
+  // A workspace-wide switch covers a brand-new conversation, which has no id of
+  // its own until the first message; a per-conversation marker can override it.
+  let workspaceOn = false
+  try {
+    workspaceOn = (await readFile(handoverFlagPath(ctx, sessionId), 'utf8')).trim() === 'on'
+  } catch {
+    workspaceOn = false
+  }
+  let marker = workspaceOn
+  try {
+    const raw = (await readFile(join(folder.dir, 'auto-agent'), 'utf8')).trim()
+    marker = raw === 'on' ? true : raw === 'off' ? false : workspaceOn
+  } catch {
+    marker = workspaceOn
+  }
+  let workflow
+  try {
+    workflow = normalizeWorkflow(JSON.parse(await readFile(join(folder.dir, 'main.json'), 'utf8')))
+  } catch {
+    workflow = undefined
+  }
+  const on = marker || workflow?.autoRun === true
+  return { on, workflow, folder }
+}
+
+/**
+ * Path of the workspace-wide hand-over flag: the folder that holds every
+ * conversation of this workspace.
+ * @param ctx - Host context.
+ * @param sessionId - any conversation of that workspace.
+ * @returns the absolute path.
+ */
+export function handoverFlagPath(ctx, sessionId = '') {
+  const folder = workflowDirOf(ctx, sessionId)
+  if (folder?.dir !== undefined) return join(folder.dir, '..', '.handover')
+  const root = workspaceRootOf(ctx, '') ?? process.cwd()
+  return join(root, FOLDER, '.handover')
+}
+
+/**
+ * One turn's worth of "the workflow answers this message".
+ *
+ * Called from the pre-step hook: if the conversation is handed over, adopt the
+ * saved graph or have the leader author one from this message, run it, and let
+ * the run publish the reply.
+ * @param ctx - Host context.
+ * @param sessionId - conversation.
+ * @param payload - the pre-step payload (carries the captured model selection).
+ * @returns true when the graph answered (the model turn is then rejected).
+ */
+export async function handOverMaybe(ctx, sessionId, payload) {
+  let state
+  try {
+    state = await handoverState(ctx, sessionId)
+  } catch {
+    return false
+  }
+  if (state.on !== true) return false
+  if (runs.size > 0 && [...runs.values()].some(run => run.sessionId === sessionId && run.status === 'running')) return false
+
+  const task = (await readLatestUserText(ctx, sessionId)) || ''
+  if (task.trim() === '') return false
+
+  let workflow = state.workflow
+  const empty = workflow === undefined || (workflow.nodes ?? []).length === 0
+  if (empty) {
+    // First message of the conversation: design the team for this task.
+    const llm = ctx.get('llm')
+    const selection = payload?.modelSelection ?? {}
+    const authored = await authorWorkflow({
+      ctx,
+      llm,
+      sessionId,
+      node: { provider: selection.provider ?? '', model: selection.model ?? '', prompt: '', title: 'Leader' },
+      task,
+      defaults: { provider: selection.provider ?? '', model: selection.model ?? '' },
+    })
+    if (authored === null) return false
+    workflow = { ...authored.workflow, autoRun: true }
+    const folder = workflowDirOf(ctx, sessionId)
+    if (folder?.dir !== undefined) {
+      await writeFile(join(folder.dir, 'main.json'), JSON.stringify(workflow, null, 2), 'utf8')
+    }
+    publishToChat(ctx, sessionId, authored.summary)
+  }
+
+  autoRuns.set(sessionId, true)
+  try {
+    await startRun(ctx, { sessionId, workflow })
+    return true
+  } catch (error) {
+    autoRuns.delete(sessionId)
+    publishToChat(ctx, sessionId, `工作流启动失败：${String(error?.message ?? error)}`)
+    return false
+  }
+}
+
+/**
+ * One turn's worth of "the workflow answers this message", run outside the
+ * agent step so a nested model request cannot queue behind the step itself.
+ * @param ctx - Host context.
+ * @param sessionId - conversation.
+ * @param task - the user message being answered.
+ * @param selection - captured model selection for this step.
+ * @returns true when a graph ran.
+ */
+export async function runHandover(ctx, sessionId, task, selection = {}) {
+  const text = String(task ?? '').trim()
+  if (text === '') return false
+  let workflow
+  try {
+    workflow = (await handoverState(ctx, sessionId)).workflow
+  } catch {
+    workflow = undefined
+  }
+  const empty = workflow === undefined || (workflow.nodes ?? []).length === 0
+  if (empty) {
+    publishToChat(ctx, sessionId, '⏳ 正在为这个任务设计工作流…')
+    const authored = await authorWorkflow({
+      ctx,
+      llm: ctx.get('llm'),
+      sessionId,
+      node: { provider: selection.provider ?? '', model: selection.model ?? '', prompt: '', title: 'Leader' },
+      task: text,
+      defaults: { provider: selection.provider ?? '', model: selection.model ?? '' },
+    })
+    if (authored === null) {
+      autoRuns.delete(sessionId)
+      publishToChat(ctx, sessionId, '没能为这个任务设计出工作流，请手动画一张或换个说法。')
+      return false
+    }
+    workflow = { ...authored.workflow, autoRun: true }
+    const folder = workflowDirOf(ctx, sessionId)
+    if (folder?.dir !== undefined) {
+      await writeFile(join(folder.dir, 'main.json'), JSON.stringify(workflow, null, 2), 'utf8')
+    }
+    publishToChat(ctx, sessionId, authored.summary)
+  }
+  publishToChat(ctx, sessionId, '⏳ 工作流运行中…')
+  try {
+    await startRun(ctx, { sessionId, workflow })
+    return true
+  } catch (error) {
+    autoRuns.delete(sessionId)
+    publishToChat(ctx, sessionId, `工作流启动失败：${String(error?.message ?? error)}`)
+    return false
+  }
 }
 
 /**
