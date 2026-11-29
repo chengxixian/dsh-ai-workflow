@@ -2006,6 +2006,9 @@ export async function startRun(ctx, request) {
           const receipt = publishToChat(ctx, request.sessionId, result.text, result.images ?? [])
           state.published = receipt.ok === true
           state.publishVia = receipt.via
+          // Remember that this run already answered, so the end-of-run fallback
+          // does not post a second copy.
+          if (receipt.ok === true) run.published = true
           if (receipt.ok !== true && receipt.error !== undefined) state.error = String(receipt.error)
           run.events.push({ at: Date.now(), nodeId: id, kind: 'publish', ...receipt })
         }
@@ -2038,6 +2041,8 @@ export async function startRun(ctx, request) {
           leaderState.text = dispatch === '' ? summary : `${dispatch}\n\n——— 成员结果 ———\n${summary}`
           const receipt = publishToChat(ctx, request.sessionId, summary, [])
           leaderState.published = receipt.ok === true
+          // The leader's summary is this run's answer; no second copy later.
+          if (receipt.ok === true) run.published = true
           leaderState.publishVia = receipt.via
           run.events.push({ at: Date.now(), nodeId: leaderId, kind: 'publish', ...receipt })
           await writeFile(join(runDir, `${leaderId}.json`), JSON.stringify({
@@ -2049,6 +2054,16 @@ export async function startRun(ctx, request) {
         }
       }
       run.status = 'done'
+      // Whatever happened above, the chat gets exactly one answer: a graph with
+      // no output node still has to report what its last node produced.
+      if (run.published !== true) {
+        const result = pickRunResult(run, workflow)
+        if (result !== null) {
+          const receipt = publishToChat(ctx, request.sessionId, result.text, result.images ?? [])
+          run.published = receipt.ok === true
+          run.events.push({ at: Date.now(), kind: 'publish', via: receipt.via, source: result.source })
+        }
+      }
     } catch (error) {
       run.status = controller.signal.aborted ? 'cancelled' : 'error'
       run.error = String(error?.message ?? error)
@@ -2057,6 +2072,13 @@ export async function startRun(ctx, request) {
           node.status = 'error'
           node.error = run.error
         }
+      }
+      // A failure must reach the chat too, otherwise the only thing the user
+      // sees is the "running" notice.
+      if (run.published !== true && request.sessionId !== undefined) {
+        const receipt = publishToChat(ctx, request.sessionId, `工作流失败：${run.error}`, [])
+        run.published = receipt.ok === true
+        run.events.push({ at: Date.now(), kind: 'publish', via: receipt.via, source: 'error' })
       }
     } finally {
       clearTimeout(timer)
@@ -2558,6 +2580,43 @@ async function serveChatReply(ctx, request) {
   if (input === undefined) return json({ ok: false, error: 'bad-body' }, 400)
   const receipt = publishToChat(ctx, input.sessionId, input.text, Array.isArray(input.images) ? input.images : [])
   return json({ ok: receipt.ok === true, ...receipt })
+}
+
+/**
+ * Which text should end up in the chat for a finished run.
+ *
+ * Order of preference: an explicit output node, then the last node that produced
+ * text, then nothing (the caller then leaves the run silent).
+ * @param run - finished run.
+ * @param workflow - the graph that ran.
+ * @returns `{ text, source, images }` or null.
+ */
+export function pickRunResult(run, workflow) {
+  const nodes = Array.isArray(workflow?.nodes) ? workflow.nodes : []
+  const stateOf = (id) => run?.nodes?.[id]
+  const outputNodes = nodes.filter(node => node.type === 'output')
+  for (const node of outputNodes) {
+    const state = stateOf(node.id)
+    if (state === undefined) continue
+    const text = String(state.text ?? '').trim()
+    if (text !== '') return { text, source: `output:${node.id}`, images: state.images ?? [] }
+  }
+  // No output node (or it stayed empty): report the last node that spoke.
+  const order = Array.isArray(run?.order) ? [...run.order].reverse() : Object.keys(run?.nodes ?? {}).reverse()
+  for (const id of order) {
+    const state = stateOf(id)
+    if (state === undefined) continue
+    const text = String(state.text ?? '').trim()
+    if (text === '') continue
+    const node = nodes.find(item => item.id === id)
+    const title = node?.title || id
+    return {
+      text: nodes.some(item => item.type === 'output') ? text : `【${title}】\n${text}`,
+      source: `node:${id}`,
+      images: state.images ?? [],
+    }
+  }
+  return null
 }
 
 /**

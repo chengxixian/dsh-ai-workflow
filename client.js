@@ -114,6 +114,8 @@ window.__ModuleLoader__.load({
       "wfAuthored": "The leader rebuilt the workflow from disk",
       "wfSelfAuthor": "Build its own workflow",
       "wfSelfAuthorHint": "When it runs, the leader asks its model for a plan and turns it into the graph, then the canvas shows the result",
+      "wfNodesDone": "nodes done",
+      "wfClearStatus": "Clear",
       "wfAutoRun": "Workflow answers",
       "wfAutoRunHint": "Let this graph answer the conversation: each new message starts it and the chat agent stands aside until the reply is ready",
       "wfFit": "Fit",
@@ -227,6 +229,8 @@ window.__ModuleLoader__.load({
       "wfAuthored": "Leader 已重建工作流并加载",
       "wfSelfAuthor": "自建工作流",
       "wfSelfAuthorHint": "运行时先让模型给出计划，由 Host 生成整张图并写盘，画布随即显示结果",
+      "wfNodesDone": "个节点完成",
+      "wfClearStatus": "清除",
       "wfAutoRun": "交给工作流",
       "wfAutoRunHint": "让这张图代替对话作答：每条新消息都会驱动它，回复就绪前聊天代理不再抢答",
       "wfFit": "适应",
@@ -836,6 +840,8 @@ function clipToWidth(ctx, text, max) {
 .dsh-wf-node-body{padding:8px 10px 10px;display:flex;flex-direction:column;gap:6px;min-height:88px;overflow:hidden}
 .dsh-wf-node-model{font-size:11px;line-height:1.4;color:var(--dsw-alias-label-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dsh-wf-badges{display:flex;gap:4px;flex-wrap:wrap;min-height:16px}
+.dsh-wf-badge.live{color:#fff;background:#16a34a;border-color:#16a34a}
+.dsh-wf-badge.err{color:#fff;background:#dc2626;border-color:#dc2626}
 .dsh-wf-badge{font-size:10px;line-height:1.5;padding:1px 6px;border-radius:6px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-secondary)}
 .dsh-wf-node-out{font-size:11px;line-height:1.45;color:var(--dsw-alias-label-secondary);max-height:46px;overflow:hidden;white-space:pre-wrap;word-break:break-word}
 .dsh-wf-mini{width:100%;height:62px;display:block;border-radius:7px;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l1);flex:none}
@@ -871,6 +877,13 @@ function clipToWidth(ctx, text, max) {
 .dsh-wf-modal-card{width:100%;max-height:88%;display:flex;flex-direction:column;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:14px;overflow:hidden;box-shadow:0 20px 50px rgba(0,0,0,.45)}
 .dsh-wf-modal-head{display:flex;align-items:center;gap:6px;padding:8px 10px;border-bottom:1px solid var(--dsw-alias-border-l1);flex:none}
 .dsh-wf-modal-title{font-weight:600;font-size:12px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dsh-wf-runbar{display:flex;align-items:center;gap:8px;padding:5px 10px;font-size:11px;border-bottom:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2)}
+.dsh-wf-runbar.live{color:var(--dsw-alias-state-success-primary,#16a34a)}
+.dsh-wf-runbar.err{color:var(--dsw-alias-state-error-primary,#dc2626)}
+.dsh-wf-runbar-state{font-weight:600}
+.dsh-wf-runbar-note{color:var(--dsw-alias-label-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:60%}
+.dsh-wf-pill.ok{color:var(--dsw-alias-state-success-primary,#16a34a)}
+.dsh-wf-pill.err{color:var(--dsw-alias-state-error-primary,#dc2626)}
 .dsh-wf-progress{display:flex;flex-direction:column;gap:3px;margin:4px 0 2px}
 .dsh-wf-progress-track{height:4px;border-radius:2px;background:var(--dsw-alias-border-l1);overflow:hidden}
 .dsh-wf-progress-fill{height:100%;border-radius:2px;background:var(--dsw-alias-state-accent-primary,#4a6cf7);transition:width .4s}
@@ -969,8 +982,12 @@ function clipToWidth(ctx, text, max) {
       const [comfyRaw, setComfyRaw] = React.useState({})
       /** ComfyUI queue snapshot: `{ ok, running, done, total, executing }`. */
       const [comfyProgress, setComfyProgress] = React.useState(null)
+      /** Id of the run already applied, so adoption never re-applies it. */
+      const lastRunId = React.useRef('')
       /** True when this conversation is answered by the workflow. */
       const [handover, setHandover] = React.useState(false)
+      /** Bumped every half second so run timing re-renders. */
+      const [, setClock] = React.useState(0)
       /** Right-clicked connection: `{ id, x, y, label }` or null. */
       const [edgeMenu, setEdgeMenu] = React.useState(null)
 
@@ -1137,6 +1154,13 @@ function clipToWidth(ctx, text, max) {
         return () => { cancelled = true; clearTimeout(timer) }
       }, [runId, t])
 
+      // Keep the elapsed time moving while a run is live.
+      React.useEffect(() => {
+        if (run === null || run.status !== 'running') return undefined
+        const timer = setInterval(() => setClock(tick => tick + 1), 500)
+        return () => clearInterval(timer)
+      }, [run])
+
       // Adopt runs this panel did not start (auto-run from the chat): the
       // canvas still has to show which node is working.
       React.useEffect(() => {
@@ -1146,6 +1170,13 @@ function clipToWidth(ctx, text, max) {
           try {
             const data = await wfCall('run/active', { query: { sessionId } })
             if (cancelled || data?.run === null || data?.run === undefined) return
+            // Only adopt a different run: re-applying the one already on screen
+            // would rebuild the banner from an empty node map.
+            if (data.run.id === lastRunId.current) return
+            // A run with no node states is not this graph's run: ignore it
+            // instead of letting it blank the banner.
+            if (Object.keys(data.run.nodes ?? {}).length === 0) return
+            lastRunId.current = data.run.id
             setRun(data.run)
             setWorkflow(current => (current === null ? current : wfApplyRun(current, data.run)), false)
             if (data.run.status === 'running') setRunId(data.run.id)
@@ -1526,6 +1557,7 @@ function clipToWidth(ctx, text, max) {
         try {
           const data = await wfCall('run', { method: 'POST', body: { sessionId, workflow } })
           try { sessionStorage.setItem(WF_RUN_KEY, data.runId) } catch { /* ignore */ }
+          lastRunId.current = data.runId
           setRunId(data.runId)
         } catch (caught) {
           setError(String(caught.message ?? caught))
@@ -2208,6 +2240,8 @@ function clipToWidth(ctx, text, max) {
                 node.type === 'model' ? h('span', { className: 'dsh-wf-badge' }, `${t('wfSkills')} ${(node.skills ?? []).length}`) : null,
                 node.type === 'model' ? h('span', { className: 'dsh-wf-badge' }, `MCP ${(node.mcps ?? []).length}`) : null,
                 node.status === 'done' && node.ms > 0 ? h('span', { className: 'dsh-wf-badge' }, `${(node.ms / 1000).toFixed(1)}s`) : null,
+                node.status === 'running' ? h('span', { className: 'dsh-wf-badge live' }, t('wfRunRunning')) : null,
+                node.status === 'error' ? h('span', { className: 'dsh-wf-badge err' }, t('wfRunFailed')) : null,
               ),
               node.type === 'comfy' && comfyUi !== null ? miniGraph(comfyUi) : null,
               node.type === 'comfy' && node.status === 'running' && comfyProgress !== null && comfyProgress.ok === true
@@ -2436,6 +2470,27 @@ function clipToWidth(ctx, text, max) {
         )
       }
 
+      /**
+       * Turn a run into the numbers the user needs to judge progress.
+       * @param {object|null} current - live run view.
+       * @returns {{ done: number, total: number, failed: object|undefined, elapsed: number, label: string }|null}
+       */
+      const runSummary = (current) => {
+        if (current === null || current === undefined) return null
+        const states = Object.values(current.nodes ?? {})
+        const done = states.filter(node => node.status === 'done').length
+        const failed = states.find(node => node.status === 'error')
+        const startedAt = current.startedAt ?? Date.now()
+        const endedAt = current.finishedAt ?? Date.now()
+        const elapsed = Math.max(0, endedAt - startedAt)
+        const label = current.status === 'running'
+          ? `${done}/${states.length} · ${(elapsed / 1000).toFixed(1)}s`
+          : `${done}/${states.length} · ${(elapsed / 1000).toFixed(1)}s`
+        return { done, total: states.length, failed, elapsed, label, status: current.status }
+      }
+
+      const summary = runSummary(run)
+
       const byId = nodeById
       const nodes = workflow?.nodes ?? []
       const edges = workflow?.edges ?? []
@@ -2508,9 +2563,28 @@ function clipToWidth(ctx, text, max) {
           h(Button, { label: running ? t('wfStop') : t('wfRun'), tone: running ? 'danger' : 'primary', disabled: workflow === null || nodes.length === 0 || sessionId === '', onClick: () => { void (running ? stopRun() : startRun()) } }),
           h(Button, { label: t('wfHelp'), title: t('wfHelpHint'), onClick: () => setNotice(t('wfHelpHint')) }),
           h('span', { className: 'dsh-wf-pill' }, saving ? t('wfSaving') : (notice || t('wfSaved'))),
-          running ? h('span', { className: 'dsh-wf-pill run' }, t('wfRunRunning')) : null,
+          running && summary !== null ? h('span', { className: 'dsh-wf-pill run' }, `${t('wfRunRunning')} · ${summary.label}`) : null,
+          run !== null && run.status !== 'running' && summary !== null
+            ? h('span', { className: run.status === 'error' ? 'dsh-wf-pill err' : 'dsh-wf-pill ok' }, `${run.status === 'error' ? t('wfRunFailed') : t('wfRunDone')} · ${summary.label}`)
+            : null,
         ),
         error === '' ? null : h('div', { className: 'dsh-wf-error' }, error),
+        summary === null
+          ? null
+          : h(
+            'div',
+            { className: `dsh-wf-runbar ${summary.status === 'error' ? 'err' : summary.status === 'running' ? 'live' : 'ok'}` },
+            h('span', { className: 'dsh-wf-runbar-state' },
+              summary.status === 'running'
+                ? `${t('wfRunRunning')} ${summary.label}`
+                : `${summary.status === 'error' ? t('wfRunFailed') : t('wfRunDone')} · ${summary.label}`),
+            summary.failed === undefined
+              ? h('span', { className: 'dsh-wf-runbar-note' }, `${summary.done}/${summary.total} ${t('wfNodesDone')}`)
+              : h('span', { className: 'dsh-wf-runbar-note' }, `${summary.failed.title || summary.failed.id}：${String(summary.failed.error ?? '').slice(0, 200)}`),
+            h('span', { className: 'dsh-wf-sp' }),
+            summary.status === 'running' ? h(Button, { label: t('wfStop'), tone: 'danger', onClick: () => void stopRun() }) : null,
+            h(Button, { label: t('wfClearStatus'), onClick: () => { setRun(null); setRunId('') } }),
+          ),
         sessionId === ''
           ? h('div', { className: 'dsh-wf-empty' }, h('strong', null, t('wfNoSession')))
           : h(

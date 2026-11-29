@@ -176,3 +176,17 @@ conversation has an id), the authoring call, the run, and the reply. What this
 DSH build does not give a plugin is a way to *end the chat agent's own turn*:
 `agent/pre-step` and `agent/inbox/inserted` are agent-scoped events that are not
 delivered here, so the chat answer still appears next to the workflow's.
+### Run status you can actually read
+
+Every run now reports itself instead of spinning:
+
+- a **run bar** under the toolbar: `running 2/5 · 8.4s` while it works,
+  `done · 12.1s` or `failed · 0.6s` with the failing node and its error text;
+- the toolbar pill repeats the same numbers;
+- each card carries a badge: **running** (green), **failed** (red) with the error
+  inside the card;
+- the elapsed time ticks live.
+
+And a run always ends with exactly one message in the chat: the output node's
+text, otherwise the last node that produced text, and on failure the error itself
+(`workflow failed: …`) — so a silent run can no longer happen.

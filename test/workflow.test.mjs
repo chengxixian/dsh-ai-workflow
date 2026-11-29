@@ -20,6 +20,7 @@ import {
   normalizeWorkflow,
   parseExchange,
   parseWorkflowPlan,
+  pickRunResult,
   readLatestUserText,
   promptFields,
   publishToChat,
@@ -936,4 +937,31 @@ test('the first message of a handed-over conversation authors and runs a graph',
   assert.equal(saved.autoRun, true, 'the authored graph joins the hand-over mode')
   assert.equal(saved.nodes.length, 3)
   assert.equal(saved.nodes.length, 3)
+})
+
+test('a finished run always has exactly one thing to post', () => {
+  const workflow = {
+    nodes: [
+      { id: 'i', type: 'input', title: '输入' },
+      { id: 'm', type: 'model', title: '写手' },
+      { id: 'o', type: 'output', title: '输出' },
+    ],
+    edges: [],
+  }
+  // Output node wins.
+  const withOutput = pickRunResult({ order: ['i', 'm', 'o'], nodes: { i: { text: '任务' }, m: { text: '成员结果' }, o: { text: '交付' } } }, workflow)
+  assert.equal(withOutput.text, '交付')
+  assert.match(withOutput.source, /^output:/)
+
+  // No output node: the last node that spoke, labelled with its title.
+  const noOutput = pickRunResult({ order: ['i', 'm'], nodes: { i: { text: '任务' }, m: { text: '成员结果' } } }, { nodes: [workflow.nodes[0], workflow.nodes[1]], edges: [] })
+  assert.match(noOutput.text, /【写手】/)
+  assert.match(noOutput.text, /成员结果/)
+
+  // Empty output node falls through to the last node with text.
+  const emptyOutput = pickRunResult({ order: ['i', 'm', 'o'], nodes: { i: { text: '任务' }, m: { text: '成员结果' }, o: { text: '' } } }, workflow)
+  assert.match(emptyOutput.text, /成员结果/)
+
+  // Nothing produced anything: no message at all.
+  assert.equal(pickRunResult({ order: ['i'], nodes: { i: { text: '' } } }, workflow), null)
 })
